@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Test, build, verify bundle (stub plug-in)
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Syntax-check shell scripts
+        run: |
+          bash -n build_macos.sh
+          bash -n scripts/ensure-signing-identity.sh
+          bash -n scripts/sign-app-bundle.sh
+          bash -n scripts/make-stub-component.sh
+          python3 -m py_compile scripts/prune-icns.py
+
+      # The real plug-in is proprietary and gitignored
+      # (assets/*.component), so CI builds against a generated stub
+      # bundle instead. This exercises config generation from the
+      # bundle's Info.plist, the .app assembly and signing steps and
+      # the unit tests -- but the resulting app cannot load an
+      # Audio Unit. Smoke-testing the real plug-in happens locally.
+      - name: Create stub .component bundle
+        run: scripts/make-stub-component.sh
+
+      - name: Run unit tests
+        run: cargo test
+
+      - name: Build and bundle app (Release, no launch)
+        run: ./build_macos.sh --no-open
+
+      - name: Verify built app bundle
+        run: |
+          APP_PATH="$(ls -d dist/*.app | head -n 1)"
+          test -n "$APP_PATH"
+          test -d "$APP_PATH"
+
+          APP_NAME="$(plutil -extract CFBundleName raw -o - "$APP_PATH/Contents/Info.plist")"
+          test -x "$APP_PATH/Contents/MacOS/${APP_NAME}"
+
+          # The plug-in bundled at build time is the stub generated above.
+          test -d "$APP_PATH/Contents/Resources/assets/StubAmp.component"
+
+          # Bundle identity must stay fixed: macOS keys the microphone
+          # grant to it (see AGENTS.md).
+          BUNDLE_ID="$(plutil -extract CFBundleIdentifier raw -o - "$APP_PATH/Contents/Info.plist")"
+          test "$BUNDLE_ID" = "com.standalone_au.app"
+
+          MIC_USAGE="$(plutil -extract NSMicrophoneUsageDescription raw -o - "$APP_PATH/Contents/Info.plist")"
+          test -n "$MIC_USAGE"
+
+          codesign --verify --deep --strict "$APP_PATH"
+          echo "Verified $APP_PATH (bundle id $BUNDLE_ID)"

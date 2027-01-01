@@ -1,0 +1,65 @@
+[package]
+name = "standalone_au"
+version = "1.0.0"
+edition = "2021"
+description = "macOS standalone host for one bundled AUv2 plug-in, written in Rust"
+license = "GPL-3.0-only"
+build = "build.rs"
+
+[[bin]]
+name = "standalone_au"
+path = "src/main.rs"
+
+[lib]
+name = "standalone_au"
+path = "src/lib.rs"
+
+# The app is a GUI audio host; always ship optimised builds.
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = true
+
+# macOS-only: the whole point of the app is hosting an Audio Unit.
+# Only the AppKit/Foundation classes actually used are enabled; the
+# default feature sets generate the entire framework and pull in ~10
+# extra crates (CloudKit, CoreImage, CoreData, ...).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSObjCRuntime",
+    "NSRunLoop",
+    "NSEnumerator",
+    "objc2-core-foundation",
+] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSAlert",
+    "NSAppearance",
+    "NSApplication",
+    "NSButton",
+    "NSButtonCell",
+    "NSCell",
+    "NSColor",
+    "NSColorSpace",
+    "NSControl",
+    "NSFont",
+    "NSGraphics",
+    "NSLayoutAnchor",
+    "NSLayoutConstraint",
+    "NSMenu",
+    "NSMenuItem",
+    "NSEvent",
+    "NSPopUpButton",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScrollView",
+    "NSTextField",
+    "NSView",
+    "NSWindow",
+    "objc2-core-foundation",
+] }
