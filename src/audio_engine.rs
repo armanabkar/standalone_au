@@ -162,6 +162,11 @@ pub struct AudioEngine {
     output_channels: usize,
     /// 1-based selected input channel of the input device.
     input_channel: u32,
+    /// Zero-based offset of the chosen input device's first channel
+    /// within the HAL device's input channels (nonzero in an aggregate).
+    input_channel_base: usize,
+    /// Number of input channels on the chosen input device.
+    input_channel_count: u32,
     render_state: Option<Box<RenderState>>,
     render_state_ptr: *mut RenderState,
     /// Owned scratch lists (kept alive here; RenderState only holds
@@ -209,6 +214,8 @@ impl AudioEngine {
             input_channels: 0,
             output_channels: 0,
             input_channel: 1,
+            input_channel_base: 0,
+            input_channel_count: 1,
             render_state: None,
             render_state_ptr: std::ptr::null_mut(),
             input_list: None,
@@ -242,6 +249,30 @@ impl AudioEngine {
     /// no device is open).
     pub fn input_channel(&self) -> u32 {
         self.input_channel
+    }
+
+    /// Clamp a requested 1-based input channel to the selected input
+    /// device's actual channel count.
+    pub fn clamp_input_channel(&self, channel: u32) -> u32 {
+        channel.clamp(1, self.input_channel_count.max(1))
+    }
+
+    /// Change the selected input channel while the HAL is stopped.
+    /// Updates the render-state channel offset without reopening the
+    /// device or re-preparing the plug-in.
+    pub fn set_input_channel(&mut self, channel: u32) {
+        let effective = self.clamp_input_channel(channel);
+        self.input_channel = effective;
+        if let Some(state) = self.render_state.as_mut() {
+            state.input_channel_offset = self.input_channel_base + (effective - 1) as usize;
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.render_state
+            .as_ref()
+            .map(|state| state.running.load(Ordering::Relaxed))
+            .unwrap_or(false)
     }
 
     pub fn has_open_device(&self) -> bool {
@@ -300,18 +331,18 @@ impl AudioEngine {
         // (no saved state) leaves device defaults untouched.
         if config.has_saved_state {
             if let Some(rate) = config.sample_rate {
-                let _ = set_device_nominal_sample_rate(output.id, rate);
+                ensure_device_nominal_sample_rate(output.id, rate);
                 if let Some(inp) = input.as_ref() {
                     if inp.id != output.id {
-                        let _ = set_device_nominal_sample_rate(inp.id, rate);
+                        ensure_device_nominal_sample_rate(inp.id, rate);
                     }
                 }
             }
             if let Some(frames) = config.buffer_frames {
-                let _ = set_device_buffer_frames(output.id, frames);
+                ensure_device_buffer_frames(output.id, frames);
                 if let Some(inp) = input.as_ref() {
                     if inp.id != output.id {
-                        let _ = set_device_buffer_frames(inp.id, frames);
+                        ensure_device_buffer_frames(inp.id, frames);
                     }
                 }
             }
@@ -327,10 +358,10 @@ impl AudioEngine {
             self.aggregate_device_id = aggregate;
             if config.has_saved_state {
                 if let Some(rate) = config.sample_rate {
-                    let _ = set_device_nominal_sample_rate(aggregate, rate);
+                    ensure_device_nominal_sample_rate(aggregate, rate);
                 }
                 if let Some(frames) = config.buffer_frames {
-                    let _ = set_device_buffer_frames(aggregate, frames);
+                    ensure_device_buffer_frames(aggregate, frames);
                 }
             }
             aggregate
@@ -561,6 +592,8 @@ impl AudioEngine {
         self.input_channels = in_ch as usize;
         self.output_channels = out_ch as usize;
         self.input_channel = selected_input_channel;
+        self.input_channel_base = input_channel_base;
+        self.input_channel_count = input_channel_count;
 
         // MIDI: first launch (no saved state) enables every input;
         // later launches restore the saved selection (parity with
@@ -645,6 +678,8 @@ impl AudioEngine {
         self.output_device_uid = None;
         self.input_device_uid = None;
         self.input_channel = 1;
+        self.input_channel_base = 0;
+        self.input_channel_count = 1;
         self.plugin_attached = false;
         self.update_power_assertion();
     }
@@ -1584,6 +1619,12 @@ pub fn set_device_nominal_sample_rate(id: AudioDeviceID, rate: f64) -> bool {
     )
 }
 
+fn ensure_device_nominal_sample_rate(id: AudioDeviceID, rate: f64) {
+    if !matches!(device_nominal_sample_rate(id), Some(current) if (current - rate).abs() < 0.01) {
+        let _ = set_device_nominal_sample_rate(id, rate);
+    }
+}
+
 pub fn device_buffer_frames(id: AudioDeviceID) -> Option<u32> {
     object_get::<u32>(
         id,
@@ -1599,6 +1640,12 @@ pub fn set_device_buffer_frames(id: AudioDeviceID, frames: u32) -> bool {
         K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
         &frames,
     )
+}
+
+fn ensure_device_buffer_frames(id: AudioDeviceID, frames: u32) {
+    if device_buffer_frames(id) != Some(frames) {
+        let _ = set_device_buffer_frames(id, frames);
+    }
 }
 
 fn buffer_frame_range(id: AudioDeviceID) -> (u32, u32) {
@@ -1888,5 +1935,25 @@ mod tests {
         assert!(!enabled.contains(&1));
         assert!(enabled.contains(&10));
         assert!(enabled.contains(&20));
+    }
+
+    #[test]
+    fn input_channel_update_adjusts_render_offset_and_clamps() {
+        let mut engine = AudioEngine::new();
+        engine.input_channel_base = 2;
+        engine.input_channel_count = 3;
+        engine.ensure_render_state();
+        engine.set_input_channel(2);
+        assert_eq!(engine.input_channel(), 2);
+        assert_eq!(
+            engine.render_state.as_ref().unwrap().input_channel_offset,
+            3
+        );
+        engine.set_input_channel(99);
+        assert_eq!(engine.input_channel(), 3);
+        assert_eq!(
+            engine.render_state.as_ref().unwrap().input_channel_offset,
+            4
+        );
     }
 }

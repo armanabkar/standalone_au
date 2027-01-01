@@ -147,10 +147,7 @@ define_class!(
             let alert = objc2_app_kit::NSAlert::new(mtm);
             alert.setMessageText(&NSString::from_str(&name));
             alert.setInformativeText(&NSString::from_str(&format!(
-                "standalone_au {version}\n\n\
-                 Runs the bundled {name} Audio Unit as a standalone app.\n\n\
-                 Audio and MIDI devices are chosen under \
-                 Audio / MIDI Settings in the application menu."
+                "{version}"
             )));
             alert.setAlertStyle(objc2_app_kit::NSAlertStyle::Informational);
             alert.addButtonWithTitle(&NSString::from_str("OK"));
@@ -727,6 +724,37 @@ impl AppState {
     /// settings window; on failure the caller restores the old
     /// config.
     pub(crate) fn open_and_start(&mut self, config: &DeviceState) -> Result<(), String> {
+        // Fast path: an input-channel-only change does not need a full
+        // reopen/unprepare cycle. Stop the HAL, update the channel
+        // offset, and restart.
+        let current = self.engine.current_device_state(&self.device_state);
+        let input_channel_only = self.engine.has_open_device()
+            && self.engine.is_running()
+            && self.plugin.is_loaded()
+            && self.plugin.is_prepared()
+            && self.engine.is_plugin_attached()
+            && same_audio_device(&current, config);
+        if input_channel_only {
+            let old_channel = self.engine.input_channel();
+            let new_channel = self
+                .engine
+                .clamp_input_channel(config.input_channel.unwrap_or(1));
+            if new_channel != old_channel {
+                self.engine.stop();
+                self.engine.set_input_channel(new_channel);
+                if let Err(error) = self.engine.start() {
+                    self.engine.set_input_channel(old_channel);
+                    return Err(error);
+                }
+            }
+            let snapshot = self.engine.current_device_state(&self.device_state);
+            self.device_state = snapshot.clone();
+            if let Err(error) = snapshot.save(&self.plugin_name) {
+                eprintln!("standalone_au: {error}");
+            }
+            return Ok(());
+        }
+
         self.engine.stop();
         if self.plugin.is_prepared() {
             self.plugin.unprepare();
@@ -758,6 +786,20 @@ impl AppState {
 // ---------------------------------------------------------------------
 // Bundled plug-in lookup
 // ---------------------------------------------------------------------
+
+/// True when `config` selects the same devices, sample rate and buffer
+/// size as `current`, so only the input channel may differ.
+fn same_audio_device(current: &DeviceState, config: &DeviceState) -> bool {
+    let rate_matches = match (current.sample_rate, config.sample_rate) {
+        (Some(a), Some(b)) => (a - b).abs() < 0.01,
+        (None, None) => true,
+        _ => false,
+    };
+    current.output_device_uid == config.output_device_uid
+        && current.input_device_uid == config.input_device_uid
+        && current.buffer_frames == config.buffer_frames
+        && rate_matches
+}
 
 /// Locate the bundled `.component`: the copy embedded in the app
 /// bundle (`Contents/Resources/assets`), preferring the bundle named
