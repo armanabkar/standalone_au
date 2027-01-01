@@ -118,6 +118,6 @@ codesign --verify --deep --strict "dist/<Plug-in Name>.app"
 | `assets/*.component` | Plug-in bundle — source of truth (gitignored, proprietary) |
 
 Runtime state lives in `~/Library/<plug-in name>/`
-(`audio-device.toml` with `output_device_uid` / `input_device_uid`,
-`plugin-state.bin`). Swapping plug-ins = replace the `.component` in
-`assets/`, rebuild.
+(`audio-device.toml` with `output_device_uid` / `input_device_uid` /
+`input_channel`, `plugin-state.bin`). Swapping plug-ins = replace the
+`.component` in `assets/`, rebuild.

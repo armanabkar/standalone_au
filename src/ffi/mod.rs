@@ -224,7 +224,9 @@ pub struct BufferList {
 
 impl BufferList {
     pub fn new(channels: usize, capacity_frames: usize) -> Self {
-        let header = std::mem::size_of::<u32>() as usize;
+        // offsetof(AudioBufferList, m_buffers[0]) includes the alignment
+        // padding after m_number_buffers.
+        let header = std::mem::size_of::<AudioBufferList>() - std::mem::size_of::<AudioBuffer>();
         let descriptors = channels * std::mem::size_of::<AudioBuffer>();
         let data_offset = align_up(header + descriptors, 16);
         let data_size = channels * capacity_frames * std::mem::size_of::<f32>();
@@ -443,6 +445,11 @@ pub fn cf_is_string(value: *const c_void) -> bool {
     !value.is_null() && unsafe { CFGetTypeID(value) == CFStringGetTypeID() }
 }
 
+/// True when `value` really is a CFNumber (plist integers arrive as NSNumber).
+pub fn cf_is_number(value: *const c_void) -> bool {
+    !value.is_null() && unsafe { CFGetTypeID(value) == CFNumberGetTypeID() }
+}
+
 /// Read a string value out of a CFDictionary, but only when the stored
 /// value genuinely is a string; otherwise None.
 pub fn string_from_dictionary(dict: CFDictionaryRef, key: &str) -> Option<String> {
@@ -475,11 +482,11 @@ pub fn number_from_dictionary(dict: CFDictionaryRef, key: &str, fallback: u32) -
     }
     let value = unsafe { CFDictionaryGetValue(dict, key_cf) };
     unsafe { CFRelease(key_cf) };
-    if value.is_null() {
+    if value.is_null() || !cf_is_number(value) {
         return fallback;
     }
     let mut out: i64 = 0;
-    // SAFETY: value is an NSNumber (CFNumber) in any real plist.
+    // SAFETY: cf_is_number verified value is a CFNumber.
     let ok = unsafe {
         CFNumberGetValue(
             value,
@@ -598,5 +605,38 @@ pub fn get_property_data(
         Some(buf)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffer_list_allocates_distinct_channel_buffers() {
+        let list = BufferList::new(3, 16);
+        assert_eq!(list.channels, 3);
+        // SAFETY: list owns its storage and initialized the header above.
+        unsafe {
+            let ptr = list.ptr_value();
+            assert_eq!((*ptr).m_number_buffers, 3);
+            for ch in 0..3 {
+                let buf = buffer_at(ptr, ch);
+                assert_eq!((*buf).m_number_channels, 1);
+                assert_eq!((*buf).m_data_byte_size, 16 * 4);
+                assert!(!(*buf).m_data.is_null());
+            }
+        }
+        let p0 = list.channel_ptr(0);
+        let p1 = list.channel_ptr(1);
+        let p2 = list.channel_ptr(2);
+        assert_ne!(p0, p1);
+        assert_ne!(p1, p2);
+        // SAFETY: each channel buffer has capacity for 16 floats.
+        unsafe {
+            *p0 = 1.0;
+            assert_eq!(*p0, 1.0);
+            assert_eq!(*p1, 0.0);
+        }
     }
 }

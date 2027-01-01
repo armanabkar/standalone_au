@@ -160,8 +160,7 @@ pub fn cocoa_ui_view(unit: AudioUnitRef) -> Option<Retained<NSView>> {
     let allocated_ref: &AnyObject = unsafe { &*allocated };
     let factory_raw: *mut AnyObject = unsafe { msg_send![allocated_ref, init] };
     if factory_raw.is_null() {
-        // SAFETY: allocated is still a live +1 object.
-        unsafe { objc_release(allocated as *mut c_void) };
+        // A failed init consumes/releases its receiver itself.
         return None;
     }
     let factory: Retained<AnyObject> =
@@ -246,8 +245,7 @@ pub fn generic_view(unit: AudioUnitRef) -> Option<Retained<NSView>> {
     let raw: *mut c_void =
         unsafe { msg_send![allocated, initWithAudioUnit: unit as *mut AnyObject] };
     if raw.is_null() {
-        // SAFETY: allocated is still a live +1 object.
-        unsafe { objc_release(allocated as *mut c_void) };
+        // A failed init consumes/releases its receiver itself.
         return None;
     }
     // SAFETY: initWithAudioUnit: is an init method and returns an

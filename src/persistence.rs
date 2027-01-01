@@ -4,7 +4,7 @@
 //! folder resets the app to defaults.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Characters that are not
 /// legal in a file name (`\ / : * ? " < > |` and control characters)
@@ -46,6 +46,8 @@ pub fn plugin_state_file(plugin_name: &str) -> PathBuf {
 pub struct DeviceState {
     pub output_device_uid: Option<String>,
     pub input_device_uid: Option<String>,
+    /// 1-based input channel of the input device (None = first/1).
+    pub input_channel: Option<u32>,
     pub sample_rate: Option<f64>,
     pub buffer_frames: Option<u32>,
     /// Enabled MIDI source unique IDs. `None` = nothing saved yet.
@@ -71,8 +73,7 @@ impl DeviceState {
         let dir = settings_directory(plugin_name);
         fs::create_dir_all(&dir).map_err(|e| format!("could not create {dir:?}: {e}"))?;
         let path = audio_device_state_file(plugin_name);
-        fs::write(&path, self.to_toml()).map_err(|e| format!("could not write {path:?}: {e}"))?;
-        Ok(())
+        write_atomic(&path, self.to_toml().as_bytes())
     }
 
     pub fn to_toml(&self) -> String {
@@ -82,6 +83,9 @@ impl DeviceState {
         }
         if let Some(uid) = &self.input_device_uid {
             out.push_str(&format!("input_device_uid = {}\n", toml_string(uid)));
+        }
+        if let Some(channel) = self.input_channel {
+            out.push_str(&format!("input_channel = {channel}\n"));
         }
         if let Some(rate) = self.sample_rate {
             out.push_str(&format!("sample_rate = {}\n", format_sample_rate(rate)));
@@ -120,6 +124,9 @@ impl DeviceState {
                 }
                 "input_device_uid" => {
                     state.input_device_uid = parse_toml_string(value);
+                }
+                "input_channel" => {
+                    state.input_channel = value.parse::<u32>().ok().filter(|n| *n >= 1);
                 }
                 // Older state files had a single device; use it for both
                 // unless the newer per-direction keys are present.
@@ -217,7 +224,29 @@ pub fn save_plugin_state(plugin_name: &str, bytes: &[u8]) -> Result<(), String> 
     let dir = settings_directory(plugin_name);
     fs::create_dir_all(&dir).map_err(|e| format!("could not create {dir:?}: {e}"))?;
     let path = plugin_state_file(plugin_name);
-    fs::write(&path, bytes).map_err(|e| format!("could not write {path:?}: {e}"))
+    write_atomic(&path, bytes)
+}
+
+/// Write through a temporary sibling file and rename, so a crash mid-write
+/// cannot leave a half-written state file behind.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| format!("invalid state file path: {path:?}"))?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("state");
+    let tmp = dir.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    if let Err(error) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("could not write {path:?}: {error}"));
+    }
+    if let Err(error) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("could not write {path:?}: {error}"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -239,6 +268,7 @@ mod tests {
         let state = DeviceState {
             output_device_uid: Some("BuiltInSpeakerDevice".into()),
             input_device_uid: Some("BuiltInMicrophoneDevice".into()),
+            input_channel: Some(2),
             sample_rate: Some(48000.0),
             buffer_frames: Some(256),
             midi_enabled: Some(vec![10, 20, -3]),
@@ -275,5 +305,16 @@ mod tests {
         let parsed = DeviceState::parse("nonsense\nsample_rate = banana\nbuffer_frames = 128\n");
         assert_eq!(parsed.sample_rate, None);
         assert_eq!(parsed.buffer_frames, Some(128));
+    }
+
+    #[test]
+    fn input_channel_zero_is_rejected_and_valid_channel_round_trips() {
+        assert_eq!(
+            DeviceState::parse("input_channel = 0\n").input_channel,
+            None
+        );
+        let parsed = DeviceState::parse("input_channel = 3\n");
+        assert_eq!(parsed.input_channel, Some(3));
+        assert!(parsed.to_toml().contains("input_channel = 3\n"));
     }
 }

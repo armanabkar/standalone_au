@@ -20,7 +20,7 @@ use crate::ffi::*;
 
 pub struct PluginHost {
     unit: AudioUnitRef,
-    pub(crate) sample_rate: f64,
+    sample_rate: f64,
     prepared: bool,
     /// Set once load() succeeded; guards double-load.
     loaded: bool,
@@ -123,7 +123,7 @@ impl PluginHost {
         self.force_first_input_bus_mono();
 
         self.input_channels = bus_channels(unit, K_AUDIO_UNIT_SCOPE_INPUT, 0);
-        self.output_channels = total_channels(unit, K_AUDIO_UNIT_SCOPE_OUTPUT);
+        self.output_channels = primary_output_channels(unit);
 
         // An output bus is required to produce sound. An output-only
         // plug-in is still valid: the engine feeds silence to any
@@ -401,7 +401,7 @@ impl PluginHost {
 
         // Re-read totals after reconfiguration.
         self.input_channels = total_channels(unit, K_AUDIO_UNIT_SCOPE_INPUT);
-        self.output_channels = total_channels(unit, K_AUDIO_UNIT_SCOPE_OUTPUT);
+        self.output_channels = primary_output_channels(unit);
         if self.output_channels < 1 {
             return Err("plug-in did not expose an audio output bus after reconfiguration".into());
         }
@@ -483,4 +483,11 @@ fn total_channels(unit: AudioUnitRef, scope: u32) -> u32 {
     (0..bus_count(unit, scope))
         .map(|bus| bus_channels(unit, scope, bus))
         .sum()
+}
+
+/// Channel count of the primary (bus 0) output bus. The engine renders
+/// only output bus 0; summing across buses would size the render buffer
+/// list larger than bus 0 expects for multi-output plug-ins.
+fn primary_output_channels(unit: AudioUnitRef) -> u32 {
+    bus_channels(unit, K_AUDIO_UNIT_SCOPE_OUTPUT, 0)
 }

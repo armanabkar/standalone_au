@@ -7,7 +7,7 @@
 //! order: engine stopped → device state saved → plug-in state
 //! saved → processor detached → editor dropped → plug-in disposed.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -27,7 +27,7 @@ use objc2_foundation::{
 };
 
 use crate::app_config::PLUGIN_NAME;
-use crate::audio_engine::{AudioEngine, MidiSource};
+use crate::audio_engine::{AudioDeviceInfo, AudioEngine, MidiSource};
 use crate::bundled_audio_unit;
 use crate::editor_view;
 use crate::mac_native_title_bar;
@@ -62,9 +62,11 @@ pub struct AppState {
 #[derive(Default)]
 pub(crate) struct AppControllerIvars {
     pub state: RefCell<Option<AppState>>,
-    pub vc_view_arrived: RefCell<bool>,
+    pub vc_view_arrived: Cell<bool>,
+    pub settings_devices: RefCell<Vec<AudioDeviceInfo>>,
     pub settings_output_popup: RefCell<Option<Retained<objc2_app_kit::NSPopUpButton>>>,
     pub settings_input_popup: RefCell<Option<Retained<objc2_app_kit::NSPopUpButton>>>,
+    pub settings_inputs_popup: RefCell<Option<Retained<objc2_app_kit::NSPopUpButton>>>,
     pub settings_rate_popup: RefCell<Option<Retained<objc2_app_kit::NSPopUpButton>>>,
     pub settings_buffer_popup: RefCell<Option<Retained<objc2_app_kit::NSPopUpButton>>>,
     pub settings_midi_doc: RefCell<Option<Retained<NSView>>>,
@@ -184,6 +186,12 @@ define_class!(
             settings_window::apply_popup_config(self, mtm);
         }
 
+        #[unsafe(method(inputIndexChanged:))]
+        fn input_index_changed(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::new().expect("inputIndexChanged on main thread");
+            settings_window::apply_popup_config(self, mtm);
+        }
+
         #[unsafe(method(midiToggled:))]
         fn midi_toggled(&self, sender: Option<&AnyObject>) {
             settings_window::midi_toggled(self, sender);
@@ -221,19 +229,31 @@ impl AppController {
 
 pub fn run() {
     let mtm = MainThreadMarker::new().expect("main must be the main thread");
-    let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    // AppKit/Foundation startup and teardown can create autoreleased
+    // objects; Rust has no implicit @autoreleasepool, so drain them
+    // explicitly around setup and after the run loop exits.
+    let (app, controller) = objc2::rc::autoreleasepool(|_| {
+        let app = NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
 
-    let controller = AppController::new(mtm);
-    let _ = CONTROLLER_POINTER.set(Retained::as_ptr(&controller) as usize);
-    app.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
+        let controller = AppController::new(mtm);
+        let _ = CONTROLLER_POINTER.set(Retained::as_ptr(&controller) as usize);
+        app.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
 
-    startup(&controller, mtm);
+        startup(&controller, mtm);
 
-    #[allow(deprecated)]
-    app.activateIgnoringOtherApps(true);
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+        (app, controller)
+    });
+
     app.run();
-    // controller/app drop here, after the run loop has exited.
+
+    objc2::rc::autoreleasepool(|_| {
+        // Release our AppKit objects after the run loop has exited.
+        drop(controller);
+        drop(app);
+    });
 }
 
 // ---------------------------------------------------------------------
@@ -300,7 +320,7 @@ fn on_au_view_controller_ready(controller: &AppController, sender: Option<&AnyOb
     let Some((view, size)) = editor_view::view_and_size_from_view_controller(raw) else {
         return;
     };
-    *controller.ivars().vc_view_arrived.borrow_mut() = true;
+    controller.ivars().vc_view_arrived.set(true);
     with_state(controller, |state| {
         state.editor_view = Some(view.clone());
         if let Some(window) = state.main_window.as_ref() {
@@ -474,7 +494,7 @@ fn create_editor_view(controller: &AppController) -> Option<Retained<NSView>> {
         // Give synchronous / quick async view controllers a brief
         // chance to arrive on the main runloop before falling back.
         let deadline = Instant::now() + Duration::from_millis(300);
-        while !*controller.ivars().vc_view_arrived.borrow() && Instant::now() < deadline {
+        while !controller.ivars().vc_view_arrived.get() && Instant::now() < deadline {
             let run_loop = NSRunLoop::currentRunLoop();
             let until = NSDate::dateWithTimeIntervalSinceNow(0.01);
             // SAFETY: NSDefaultRunLoopMode is a valid static mode string.
@@ -640,8 +660,10 @@ pub(crate) fn do_shutdown(controller: &AppController) {
     // Drop the settings controls too: the window is released above, and
     // these ivars are the remaining owning references.
     let ivars = controller.ivars();
+    ivars.settings_devices.replace(Vec::new());
     ivars.settings_output_popup.replace(None);
     ivars.settings_input_popup.replace(None);
+    ivars.settings_inputs_popup.replace(None);
     ivars.settings_rate_popup.replace(None);
     ivars.settings_buffer_popup.replace(None);
     ivars.settings_midi_doc.replace(None);

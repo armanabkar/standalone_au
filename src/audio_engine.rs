@@ -38,7 +38,7 @@ use crate::ffi::*;
 use crate::persistence::DeviceState;
 
 /// Scratch capacity in frames. Generous enough for any buffer size a
-/// user can pick (64..4096) plus headroom; allocated once at attach
+/// user can pick (16..4096) plus headroom; allocated once at attach
 /// time, never in the callback.
 pub const MAX_FRAMES: usize = 8192;
 /// Fixed-size MIDI packet storage; avoids heap allocation in the
@@ -100,6 +100,9 @@ pub struct RenderState {
     /// HAL input capture (filled by pulling bus 1 of the HAL unit).
     pub input_buffers: [usize; 8],
     pub input_channels: usize,
+    /// Zero-based index of the device input channel routed to the
+    /// plug-in's first input channel.
+    pub input_channel_offset: usize,
     pub input_frames: usize,
     /// Plug-in output scratch.
     pub output_buffers: [usize; 8],
@@ -126,6 +129,7 @@ impl RenderState {
             hal_input_enabled: AtomicBool::new(false),
             input_buffers: [0; 8],
             input_channels: 0,
+            input_channel_offset: 0,
             input_frames: 0,
             output_buffers: [0; 8],
             output_channels: 0,
@@ -156,6 +160,8 @@ pub struct AudioEngine {
     opened_buffer_frames: u32,
     input_channels: usize,
     output_channels: usize,
+    /// 1-based selected input channel of the input device.
+    input_channel: u32,
     render_state: Option<Box<RenderState>>,
     render_state_ptr: *mut RenderState,
     /// Owned scratch lists (kept alive here; RenderState only holds
@@ -202,6 +208,7 @@ impl AudioEngine {
             opened_buffer_frames: FALLBACK_BLOCK_SIZE as u32,
             input_channels: 0,
             output_channels: 0,
+            input_channel: 1,
             render_state: None,
             render_state_ptr: std::ptr::null_mut(),
             input_list: None,
@@ -229,6 +236,12 @@ impl AudioEngine {
     /// Selected physical input device (0 when none / before open).
     pub fn input_device_id(&self) -> AudioDeviceID {
         self.input_device_id
+    }
+
+    /// 1-based selected input channel of the input device (1 when
+    /// no device is open).
+    pub fn input_channel(&self) -> u32 {
+        self.input_channel
     }
 
     pub fn has_open_device(&self) -> bool {
@@ -437,6 +450,24 @@ impl AudioEngine {
             1
         };
         let out_ch = hardware.output_channels.max(1);
+        // Which input channel of the chosen input device feeds the
+        // plug-in. In a private aggregate the output device comes first,
+        // so its input channels (if any) shift the chosen input device's
+        // channels. Clamp to the chosen device's actual channel count
+        // (it may have changed since the choice was saved).
+        let (input_channel_base, input_channel_count) = match (&separate_input, input.as_ref()) {
+            (Some(_), Some(inp)) => (output.input_channels as usize, inp.input_channels.max(1)),
+            (None, Some(inp)) => (0, inp.input_channels.max(1)),
+            _ => (0, 1),
+        };
+        let selected_input_channel = if has_input {
+            config
+                .input_channel
+                .unwrap_or(1)
+                .clamp(1, input_channel_count)
+        } else {
+            1
+        };
 
         // Stream formats must match the device before initialize.
         if has_input {
@@ -483,8 +514,8 @@ impl AudioEngine {
         // Render callback (refCon = RenderState, configured at attach).
         self.ensure_render_state();
         if let Some(state) = self.render_state.as_mut() {
-            state.hal_unit = hal;
             state.hal_input_enabled.store(has_input, Ordering::SeqCst);
+            state.input_channel_offset = input_channel_base + (selected_input_channel - 1) as usize;
         }
         let callback = AURenderCallbackStruct {
             input_proc: Some(hal_render),
@@ -529,10 +560,12 @@ impl AudioEngine {
         self.opened_buffer_frames = buffer_frames;
         self.input_channels = in_ch as usize;
         self.output_channels = out_ch as usize;
+        self.input_channel = selected_input_channel;
 
         // MIDI: first launch (no saved state) enables every input;
         // later launches restore the saved selection (parity with
-        // AudioEngine::initialise).
+        // AudioEngine::initialise), while still enabling sources that
+        // have never been seen before.
         self.ensure_midi();
         let sources = enumerate_midi_sources();
         if config.has_saved_state {
@@ -545,8 +578,7 @@ impl AudioEngine {
                 self.midi_enabled = saved.iter().copied().collect();
                 self.midi_seen.extend(saved.iter().copied());
             }
-            self.midi_seen
-                .extend(sources.iter().map(|source| source.unique_id));
+            enable_new_midi_sources(&mut self.midi_seen, &mut self.midi_enabled, &sources);
         } else {
             for source in &sources {
                 self.midi_enabled.insert(source.unique_id);
@@ -581,6 +613,7 @@ impl AudioEngine {
         }
         if let Some(state) = self.render_state.as_mut() {
             state.hal_unit = std::ptr::null_mut();
+            state.plugin_unit = std::ptr::null_mut();
             state.hal_input_enabled.store(false, Ordering::SeqCst);
             state.running.store(false, Ordering::SeqCst);
             state.direct_output = false;
@@ -611,6 +644,7 @@ impl AudioEngine {
         self.input_device_id = 0;
         self.output_device_uid = None;
         self.input_device_uid = None;
+        self.input_channel = 1;
         self.plugin_attached = false;
         self.update_power_assertion();
     }
@@ -707,6 +741,11 @@ impl AudioEngine {
         }
         if let Some(state) = self.render_state.as_mut() {
             state.running.store(false, Ordering::SeqCst);
+            if state.overflow_warned.swap(false, Ordering::Relaxed) {
+                eprintln!(
+                    "standalone_au: render block larger than scratch capacity; emitted silence"
+                );
+            }
         }
     }
 
@@ -880,11 +919,7 @@ impl AudioEngine {
     /// devices are enabled by default). Called on the main thread.
     pub fn refresh_midi_sources(&mut self) {
         let sources = enumerate_midi_sources();
-        for source in &sources {
-            if self.midi_seen.insert(source.unique_id) {
-                self.midi_enabled.insert(source.unique_id);
-            }
-        }
+        enable_new_midi_sources(&mut self.midi_seen, &mut self.midi_enabled, &sources);
         self.connect_midi_sources(sources);
     }
 
@@ -944,6 +979,11 @@ impl AudioEngine {
             } else {
                 previous.input_device_uid.clone()
             },
+            input_channel: if self.has_open_device() {
+                Some(self.input_channel)
+            } else {
+                previous.input_channel
+            },
             sample_rate: if self.has_open_device() {
                 Some(self.opened_sample_rate)
             } else {
@@ -969,6 +1009,20 @@ fn sorted_ids(set: &HashSet<i64>) -> Vec<i64> {
     let mut ids: Vec<i64> = set.iter().copied().collect();
     ids.sort_unstable();
     ids
+}
+
+/// Insert previously unseen MIDI source IDs into `seen` and (by default)
+/// enable them, without re-enabling sources the user turned off.
+fn enable_new_midi_sources(
+    seen: &mut HashSet<i64>,
+    enabled: &mut HashSet<i64>,
+    sources: &[MidiSource],
+) {
+    for source in sources {
+        if seen.insert(source.unique_id) {
+            enabled.insert(source.unique_id);
+        }
+    }
 }
 
 impl Drop for AudioEngine {
@@ -1026,7 +1080,7 @@ unsafe extern "C" fn hal_render(
     };
 
     let zero_output = |state: &RenderState| {
-        for ch in 0..output_channels.min(8) {
+        for ch in 0..state.output_channels.min(8) {
             let ptr = state.output_buffers[ch] as *mut f32;
             if !ptr.is_null() {
                 zero_f32_samples(ptr, frames_usize.min(MAX_FRAMES));
@@ -1048,11 +1102,7 @@ unsafe extern "C" fn hal_render(
     }
 
     if frames_usize > MAX_FRAMES {
-        if !(*state).overflow_warned.swap(true, Ordering::SeqCst) {
-            eprintln!(
-                "standalone_au: render block larger than scratch capacity; emitting silence"
-            );
-        }
+        let _ = (*state).overflow_warned.swap(true, Ordering::Relaxed);
         for ch in 0..output_channels {
             let buf = buffer_mut(io_data, ch);
             if !(*buf).m_data.is_null() {
@@ -1264,7 +1314,9 @@ unsafe extern "C" fn plugin_input_render(
         let src_ch = if in_channels == 0 {
             usize::MAX
         } else {
-            ch.min(in_channels - 1).min(7)
+            ((*state).input_channel_offset + ch)
+                .min(in_channels - 1)
+                .min(7)
         };
         let src = if src_ch == usize::MAX {
             std::ptr::null()
@@ -1637,14 +1689,16 @@ fn select_input_device(
             return Some(found.clone());
         }
     }
+    // Prefer the output device when it is a duplex interface (e.g. a
+    // USB audio interface chosen as output): its inputs follow the
+    // selected output instead of the system default microphone.
+    if output.input_channels > 0 {
+        return Some(output.clone());
+    }
     if let Some(id) = default_device_id(K_AUDIO_HARDWARE_PROPERTY_DEFAULT_INPUT_DEVICE) {
         if let Some(found) = devices.iter().find(|d| usable(d) && d.id == id) {
             return Some(found.clone());
         }
-    }
-    // Prefer the output device when it is a duplex interface.
-    if output.input_channels > 0 {
-        return Some(output.clone());
     }
     devices.iter().find(|d| usable(d)).cloned()
 }
@@ -1805,4 +1859,34 @@ pub fn enumerate_midi_sources() -> Vec<MidiSource> {
         });
     }
     sources
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(unique_id: i64) -> MidiSource {
+        MidiSource {
+            endpoint: unique_id as usize,
+            unique_id,
+            name: format!("Source {unique_id}"),
+        }
+    }
+
+    #[test]
+    fn new_midi_sources_are_enabled_without_reenabling_disabled_ones() {
+        let mut seen: HashSet<i64> = [1, 10].into_iter().collect();
+        let mut enabled: HashSet<i64> = [10].into_iter().collect();
+        // 1 was seen before (and disabled by the user); 20 is brand new.
+        enable_new_midi_sources(
+            &mut seen,
+            &mut enabled,
+            &[source(1), source(10), source(20)],
+        );
+        assert!(seen.contains(&1));
+        assert!(seen.contains(&20));
+        assert!(!enabled.contains(&1));
+        assert!(enabled.contains(&10));
+        assert!(enabled.contains(&20));
+    }
 }

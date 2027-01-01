@@ -46,6 +46,7 @@ extern "C" {
     pub fn CFArrayGetCount(the_array: CFArrayRef) -> i64;
     pub fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: i64) -> *const c_void;
     pub fn CFArrayAppendValue(the_array: CFMutableArrayRef, value: *const c_void);
+    pub fn CFNumberGetTypeID() -> usize;
     pub fn CFNumberGetValue(number: *const c_void, the_type: i64, out_value: *mut c_void) -> bool;
     pub fn CFDataGetLength(the_data: CFDataRef) -> i64;
     pub fn CFDataGetBytePtr(the_data: CFDataRef) -> *const u8;

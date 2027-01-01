@@ -8,6 +8,7 @@
 //! released while their own action is running), and deleting the
 //! settings folder resets everything.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 
 use objc2::rc::Retained;
@@ -25,11 +26,11 @@ use crate::audio_engine::{enumerate_devices, AudioDeviceInfo};
 use crate::persistence::{format_sample_rate, DeviceState};
 
 const WINDOW_WIDTH: f64 = 560.0;
-const WINDOW_HEIGHT: f64 = 520.0;
+const WINDOW_HEIGHT: f64 = 588.0;
 const MARGIN: f64 = 20.0;
-const BUFFER_PRESETS: [u32; 7] = [64, 128, 256, 512, 1024, 2048, 4096];
-/// Space below the buffer popup, derived from the layout below.
-const MIDI_SCROLL_HEIGHT: f64 = WINDOW_HEIGHT - 344.0;
+const BUFFER_PRESETS: [u32; 9] = [16, 32, 64, 128, 256, 512, 1024, 2048, 4096];
+/// Height of the MIDI scroll view, derived from the layout below.
+const MIDI_SCROLL_HEIGHT: f64 = WINDOW_HEIGHT - 446.0;
 
 pub(crate) fn show_settings_window(controller: &AppController, mtm: MainThreadMarker) {
     let existing = with_state(controller, |s| {
@@ -84,6 +85,20 @@ pub(crate) fn show_settings_window(controller: &AppController, mtm: MainThreadMa
     y -= 26.0;
     let input_popup = make_popup(mtm, ctrl_obj, MARGIN, y - 30.0, width, sel!(deviceChanged:));
     content.addSubview(&input_popup);
+    y -= 42.0;
+
+    // Which input of the chosen input device feeds the plug-in.
+    content.addSubview(&make_label("Inputs", mtm, MARGIN, y - 26.0, 200.0));
+    y -= 26.0;
+    let inputs_popup = make_popup(
+        mtm,
+        ctrl_obj,
+        MARGIN,
+        y - 30.0,
+        width,
+        sel!(inputIndexChanged:),
+    );
+    content.addSubview(&inputs_popup);
     y -= 42.0;
 
     content.addSubview(&make_label("Sample Rate", mtm, MARGIN, y - 26.0, 200.0));
@@ -163,6 +178,10 @@ pub(crate) fn show_settings_window(controller: &AppController, mtm: MainThreadMa
         .replace(Some(input_popup));
     controller
         .ivars()
+        .settings_inputs_popup
+        .replace(Some(inputs_popup));
+    controller
+        .ivars()
         .settings_rate_popup
         .replace(Some(rate_popup));
     controller
@@ -195,16 +214,19 @@ pub(crate) fn refresh_settings_window(controller: &AppController, mtm: MainThrea
 
 /// Repopulate popup items and MIDI checkboxes from the engine state.
 fn populate_settings(controller: &AppController, mtm: MainThreadMarker) {
+    let devices = enumerate_devices();
+    // Keep the same snapshot for popup_config so indices always map to
+    // the device list that populated the popups.
+    controller.ivars().settings_devices.replace(devices.clone());
     let (
-        devices,
         current_rate,
         current_buffer,
         current_output_id,
         current_input_id,
+        current_input_channel,
         sources,
         enabled_ids,
     ) = with_state(controller, |s| {
-        let devices = enumerate_devices();
         let current_output_id = if s.engine.has_open_device() {
             Some(s.engine.output_device_id()).filter(|id| *id != 0)
         } else {
@@ -221,12 +243,17 @@ fn populate_settings(controller: &AppController, mtm: MainThreadMarker) {
                 .find(|d| Some(&d.uid) == s.device_state.input_device_uid.as_ref())
                 .map(|d| d.id)
         };
+        let current_input_channel = if s.engine.has_open_device() {
+            Some(s.engine.input_channel())
+        } else {
+            s.device_state.input_channel
+        };
         (
-            devices,
             Some(s.engine.sample_rate()),
             Some(s.engine.block_size() as u32),
             current_output_id,
             current_input_id,
+            current_input_channel,
             s.engine.midi_sources().to_vec(),
             s.engine.midi_enabled_ids(),
         )
@@ -244,17 +271,35 @@ fn populate_settings(controller: &AppController, mtm: MainThreadMarker) {
         } else {
             Some(0)
         });
-    let input_sel = current_input_id
-        .and_then(|id| input_devices.iter().position(|d| d.id == id))
-        .or(if input_devices.is_empty() {
-            None
-        } else {
-            Some(0)
-        });
 
     let selected_output = output_sel
         .and_then(|i| output_devices.get(i).copied())
         .or_else(|| output_devices.first().copied());
+
+    // Default the input to the selected output device when it is a
+    // duplex interface (has inputs too), matching `select_input_device`.
+    let input_sel = current_input_id
+        .and_then(|id| input_devices.iter().position(|d| d.id == id))
+        .or_else(|| {
+            selected_output
+                .filter(|d| d.input_channels > 0)
+                .and_then(|d| input_devices.iter().position(|x| x.id == d.id))
+                .or(if input_devices.is_empty() {
+                    None
+                } else {
+                    Some(0)
+                })
+        });
+
+    let selected_input = input_sel.and_then(|i| input_devices.get(i).copied());
+    let input_channels = selected_input.map(|d| d.input_channels.max(1)).unwrap_or(1);
+    let inputs_titles: Vec<String> = (1..=input_channels).map(|n| n.to_string()).collect();
+    let inputs_sel = Some(
+        current_input_channel
+            .unwrap_or(1)
+            .clamp(1, input_channels)
+            .saturating_sub(1) as usize,
+    );
 
     let rates = selected_output
         .map(|d| d.available_sample_rates.clone())
@@ -276,7 +321,7 @@ fn populate_settings(controller: &AppController, mtm: MainThreadMarker) {
         }
     }
     if buffer_options.is_empty() {
-        buffer_options = vec![128, 256, 512];
+        buffer_options = vec![16, 32, 64, 128, 256, 512];
     }
     let buffer_sel = current_buffer
         .and_then(|b| buffer_options.iter().position(|f| *f == b))
@@ -295,6 +340,9 @@ fn populate_settings(controller: &AppController, mtm: MainThreadMarker) {
     }
     if let Some(popup) = controller.ivars().settings_input_popup.borrow().as_ref() {
         set_popup_items(popup, &input_titles, input_sel);
+    }
+    if let Some(popup) = controller.ivars().settings_inputs_popup.borrow().as_ref() {
+        set_popup_items(popup, &inputs_titles, inputs_sel);
     }
     if let Some(popup) = controller.ivars().settings_rate_popup.borrow().as_ref() {
         set_popup_items(popup, &rate_titles, rate_sel);
@@ -417,12 +465,12 @@ pub(crate) fn apply_popup_config(controller: &AppController, mtm: MainThreadMark
 
 /// Read the settings popups into a DeviceState to apply.
 fn popup_config(controller: &AppController) -> Option<DeviceState> {
-    let devices = enumerate_devices();
+    let devices = controller.ivars().settings_devices.borrow().clone();
     let output_devices: Vec<&AudioDeviceInfo> =
         devices.iter().filter(|d| d.output_channels > 0).collect();
     let input_devices: Vec<&AudioDeviceInfo> =
         devices.iter().filter(|d| d.input_channels > 0).collect();
-    let selected = |popup: &std::cell::RefCell<Option<Retained<NSPopUpButton>>>,
+    let selected = |popup: &RefCell<Option<Retained<NSPopUpButton>>>,
                     list: &[&AudioDeviceInfo]|
      -> Option<String> {
         let index = popup.borrow().as_ref()?.indexOfSelectedItem();
@@ -434,15 +482,29 @@ fn popup_config(controller: &AppController) -> Option<DeviceState> {
     };
     let output_device_uid = selected(&controller.ivars().settings_output_popup, &output_devices);
     let input_device_uid = selected(&controller.ivars().settings_input_popup, &input_devices);
+    // The Inputs popup lists "1", "2", ... (1-based channels) for the
+    // selected input device.
+    let input_channel = controller
+        .ivars()
+        .settings_inputs_popup
+        .borrow()
+        .as_ref()
+        .and_then(|popup| {
+            let index = popup.indexOfSelectedItem();
+            if index >= 0 {
+                Some(index as u32 + 1)
+            } else {
+                None
+            }
+        });
 
-    let parse_popup =
-        |popup: &std::cell::RefCell<Option<Retained<NSPopUpButton>>>| -> Option<String> {
-            popup
-                .borrow()
-                .as_ref()?
-                .titleOfSelectedItem()
-                .map(|title| title.to_string())
-        };
+    let parse_popup = |popup: &RefCell<Option<Retained<NSPopUpButton>>>| -> Option<String> {
+        popup
+            .borrow()
+            .as_ref()?
+            .titleOfSelectedItem()
+            .map(|title| title.to_string())
+    };
     let sample_rate = parse_popup(&controller.ivars().settings_rate_popup)
         .and_then(|t| t.trim_end_matches(" Hz").trim().parse::<f64>().ok());
     let buffer_frames = parse_popup(&controller.ivars().settings_buffer_popup)
@@ -451,6 +513,7 @@ fn popup_config(controller: &AppController) -> Option<DeviceState> {
     Some(DeviceState {
         output_device_uid,
         input_device_uid,
+        input_channel,
         sample_rate,
         buffer_frames,
         midi_enabled: None, // filled from the engine at persist time
@@ -503,4 +566,3 @@ fn set_popup_items(popup: &NSPopUpButton, titles: &[String], selected: Option<us
         popup.selectItemAtIndex(index as isize);
     }
 }
-

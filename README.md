@@ -22,11 +22,11 @@ For a build without the real plug-in (e.g. CI smoke checks), run
 the resulting app builds and bundles correctly but cannot load an
 Audio Unit.
 
-Output device, input device, sample rate, buffer size and MIDI
-inputs (e.g. a footswitch) are set under **Audio / MIDI Settings…** in
-the application menu (⌘,). Choices are restored on every launch;
-deleting `~/Library/<Plug-in Name>/` resets them (it holds
-`audio-device.toml` and `plugin-state.bin`). When the chosen input and
+Output device, input device and input channel, sample rate, buffer
+size and MIDI inputs (e.g. a footswitch) are set under **Audio / MIDI
+Settings…** in the application menu (⌘,). Choices are restored on
+every launch; deleting `~/Library/<Plug-in Name>/` resets them (it
+holds `audio-device.toml` and `plugin-state.bin`). When the chosen input and
 output are different physical devices (built-in microphone + speakers
 on modern Macs), the app combines them into a process-private aggregate
 device automatically, so the same path works for hardware interfaces

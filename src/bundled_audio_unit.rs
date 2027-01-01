@@ -157,15 +157,16 @@ fn info_dictionary_for_bundle(bundle_path: &Path) -> Option<CFDictionaryRef> {
     }
 }
 
-/// Display name (CFBundleName/CFBundleDisplayName, with control
-/// characters flattened to spaces) for a component bundle, if readable. Used at
-/// runtime to name the window/settings folder from the embedded
-/// plug-in itself rather than trusting build-time generation.
+/// Display name (CFBundleName/CFBundleDisplayName, same precedence as
+/// build.rs/build_macos.sh, with control characters flattened to spaces)
+/// for a component bundle, if readable. Used at runtime to name the
+/// window/settings folder from the embedded plug-in itself rather than
+/// trusting build-time generation.
 pub fn component_display_name(bundle_path: &Path) -> Option<String> {
     let info = info_dictionary_for_bundle(bundle_path)?;
-    let name = string_from_dictionary(info, "CFBundleDisplayName")
+    let name = string_from_dictionary(info, "CFBundleName")
         .filter(|s| !s.is_empty())
-        .or_else(|| string_from_dictionary(info, "CFBundleName"));
+        .or_else(|| string_from_dictionary(info, "CFBundleDisplayName"));
     unsafe { CFRelease(info) };
     name.map(|n| {
         n.chars()
